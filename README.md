@@ -1,13 +1,14 @@
 # SpeakerPrep
 
-## Building & Distribution
+Menu bar app for macOS that allows you to place one AU effect on a stereo pair of your choice. For example, let's say that you are used to using Goodhertz CanOpener Studio within your DAW on channels 3-4, and you'd like your system audio (Spotify/YouTube) on channels 1-2 to have the same effect.
 
-Outside the App Store, no sandbox. For now: bump the version (target > General >
-Identity: Build for every new archive, Version when the release is meaningful),
-then Archive, Distribute App, Custom, Copy App, signed with the free Personal
-Team, zipped. Other Macs must allow it once in
-System Settings > Privacy & Security (Open Anyway). Developer ID + notarization
-removes that step when a paid account is worth it; nothing else changes.
-Hardened runtime is already on because notarization will require it; the app
-needs no exception entitlements. If an AUv2 plugin ever fails to load under
-library validation, the fix is com.apple.security.cs.disable-library-validation.
+![Screenshot](screenshot.png)
+
+This project uses the Core Audio tap feature of macOS rather than acting as a custom driver. It is intended to be very simple, only handling a few use cases. There are more advanced apps like [SoundSource](https://rogueamoeba.com/soundsource/) which implement a custom driver.
+
+## Build
+
+With this simple method the user will have to explitly allow it because it won't be signed.
+
+- Bump the build version (Targets/SpeakerPrep > General > Identity > Build).
+- Product > Archive, then Distribute App, Custom, Copy App.
