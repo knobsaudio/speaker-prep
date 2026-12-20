@@ -18,10 +18,12 @@ struct SettingsService {
                 componentManufacturer: UInt32(defaults.integer(forKey: "effectManufacturer"))
             )
         }
+        let savedBufferSize = defaults.integer(forKey: "bufferSize")
         return Config(
             deviceUID: defaults.string(forKey: "deviceUID"),
             left: defaults.object(forKey: "leftChannel") as? Int,
             effectID: effectID,
+            bufferSize: savedBufferSize > 0 ? savedBufferSize : 512,
             isTapping: defaults.bool(forKey: "isTapping"),
             isBypassed: defaults.bool(forKey: "isBypassed")
         )
@@ -39,6 +41,7 @@ struct SettingsService {
             defaults.removeObject(forKey: "effectSubType")
             defaults.removeObject(forKey: "effectManufacturer")
         }
+        defaults.set(c.bufferSize, forKey: "bufferSize")
         defaults.set(c.isTapping, forKey: "isTapping")
         defaults.set(c.isBypassed, forKey: "isBypassed")
     }

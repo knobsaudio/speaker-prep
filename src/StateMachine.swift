@@ -18,15 +18,18 @@ struct Config {
     var deviceUID: String?
     var left: Int? // 0-based, relative to entire device
     var effectID: EffectID?
+    var bufferSize: Int
     var isTapping: Bool
     var isBypassed: Bool
 }
 
 struct Stream: Equatable {
+    var id: AudioStreamID
     var index: Int
     var lo: Int  // 0-based, relative to entire device
     var hi: Int
     var sampleRate: Double
+    var bitDepth: Int
 
     func contains(channel: Int) -> Bool {
         lo <= channel && channel < hi
@@ -36,6 +39,9 @@ struct Stream: Equatable {
 struct Device {
     var uid: String
     var name: String
+    var minBufferSize: Int
+    var maxBufferSize: Int
+    var availableSampleRates: [Double]
     var outputStreams: [Stream]
 }
 
@@ -54,6 +60,7 @@ struct TapLayout: Equatable {
     var outputStream: Stream
     var left: Int  // 0-based, relative to stream
     var effectID: EffectID
+    var bufferSize: Int
 }
 
 struct Tap {
@@ -128,12 +135,19 @@ func makeTapLayout(_ c: Config, _ devices: [Device]) -> LayoutResult
     }
 
     let streamRelativeLeft = left - outputStream.lo
+    let bufferSize: Int
+    if device.minBufferSize > 0, device.minBufferSize <= device.maxBufferSize {
+        bufferSize = min(max(c.bufferSize, device.minBufferSize), device.maxBufferSize)
+    } else {
+        bufferSize = c.bufferSize
+    }
 
     return .ready(TapLayout(
         deviceUID: device.uid,
         outputStream: outputStream,
         left: streamRelativeLeft,
-        effectID: effectID
+        effectID: effectID,
+        bufferSize: bufferSize
     ))
 }
 
@@ -178,6 +192,7 @@ final class StateMachine: ObservableObject {
     @Published private(set) var publishedIsBypassed: Bool = false
     @Published private(set) var publishedEffectStatus: EffectStatus = .none
     @Published private(set) var publishedEffect: Effect?
+    @Published private(set) var publishedEffectLatency: Double = 0
     @Published private(set) var publishedDevices: [Device] = []
     @Published private(set) var publishedEffects: [Effect] = []
 
@@ -186,13 +201,16 @@ final class StateMachine: ObservableObject {
         deviceUID: nil,
         left: nil,
         effectID: nil,
+        bufferSize: 512,
         isTapping: false,
         isBypassed: false
     )
     private var effectState: EffectState = .none
+    private var latencyListener: AudioUnitListener?
     private var tapState: TapState = .idle
     private var deviceListListener: HardwareListener?
     private var watchedDevice: (uid: String, listener: HardwareListener)?
+    private var watchedStream: (id: AudioStreamID, listener: HardwareListener)?
     private var processListListener: HardwareListener?
     private var watchedProcesses: [AudioObjectID: HardwareListener] = [:]
     private var tappedProcesses: [AudioObjectID] = []
@@ -214,11 +232,17 @@ final class StateMachine: ObservableObject {
         if let w = watchedDevice {
             HardwareService.stopListening(w.listener, queue)
         }
+        if let w = watchedStream {
+            HardwareService.stopListening(w.listener, queue)
+        }
         if let l = processListListener {
             HardwareService.stopListening(l, queue)
         }
         for listener in watchedProcesses.values {
             HardwareService.stopListening(listener, queue)
+        }
+        if let l = latencyListener {
+            HardwareService.stopListeningToAudioUnit(l)
         }
         if case .running(let p) = tapState {
             HardwareService.stopTap(p)
@@ -234,6 +258,15 @@ final class StateMachine: ObservableObject {
             self.desiredConfig = c
             self.evaluate()
             onSettled?()
+        }
+    }
+    
+    func setDeviceSampleRate(_ uid: String, _ sampleRate: Double) {
+        dispatchPrecondition(condition: .onQueue(DispatchQueue.main))
+        
+        queue.async {
+            _ = HardwareService.setDeviceSampleRate(uid, sampleRate)
+            self.evaluate()
         }
     }
     
@@ -268,12 +301,15 @@ final class StateMachine: ObservableObject {
             DispatchQueue.main.async {
                 self.publishedDevices = []
             }
+            watchStream(nil)
             fail("The audio devices are not available.")
             return
         }
         DispatchQueue.main.async {
             self.publishedDevices = devices
         }
+        
+        watchStream(selectedStreamID(in: devices))
         
         guard desiredConfig.isTapping else {
             stopTap()
@@ -324,6 +360,39 @@ final class StateMachine: ObservableObject {
         }
         
         watchedDevice = (uid: uid, listener: listener)
+    }
+    
+    private func selectedStreamID(in devices: [Device]) -> AudioStreamID? {
+        dispatchPrecondition(condition: .onQueue(queue))
+        
+        guard let uid = desiredConfig.deviceUID,
+              let left = desiredConfig.left,
+              let device = devices.first(where: { $0.uid == uid })
+        else {
+            return nil
+        }
+        let right = left + 1
+        return device.outputStreams.first(where: {
+            $0.contains(channel: left) && $0.contains(channel: right)
+        })?.id
+    }
+    
+    private func watchStream(_ streamID: AudioStreamID?) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        
+        if watchedStream?.id == streamID { return }
+        
+        if let w = watchedStream {
+            HardwareService.stopListening(w.listener, queue)
+            watchedStream = nil
+        }
+        
+        guard let streamID = streamID else { return }
+        
+        let listener = HardwareService.listenToStream(streamID, queue) {
+            [weak self] in self?.reevaluate()
+        }
+        watchedStream = (id: streamID, listener: listener)
     }
     
     private func reconcileProcesses(for tap: Tap) {
@@ -385,16 +454,24 @@ final class StateMachine: ObservableObject {
         
         let effectStatus: EffectStatus
         let effect: Effect?
+        let effectLatency: Double
         switch effectState {
         case .none:
             effectStatus = .none
             effect = nil
+            effectLatency = 0
         case .ready(let e):
             effectStatus = .ready(e.name)
             effect = e
+            if let avUnit = e.avAudioUnit {
+                effectLatency = avUnit.auAudioUnit.latency
+            } else {
+                effectLatency = 0
+            }
         case .failed(_, let message):
             effectStatus = .failed(message)
             effect = nil
+            effectLatency = 0
         }
         
         let tapStatus: TapStatus
@@ -411,6 +488,7 @@ final class StateMachine: ObservableObject {
         DispatchQueue.main.async {
             self.publishedEffect = effect
             self.publishedEffectStatus = effectStatus
+            self.publishedEffectLatency = effectLatency
             self.publishedTapStatus = tapStatus
             self.publishedIsBypassed = isBypassed
         }
@@ -444,6 +522,14 @@ final class StateMachine: ObservableObject {
             avAudioUnit.auAudioUnit.fullState = state
         }
         
+        latencyListener = HardwareService.listenToEffectLatency(avAudioUnit) {
+            [weak self] in
+            guard let self = self else { return }
+            self.queue.async {
+                self.publish()
+            }
+        }
+        
         print("Effect started \(desiredEffect.name).")
         
         effectState = .ready(Effect(
@@ -460,6 +546,11 @@ final class StateMachine: ObservableObject {
         if case .none = effectState { return }
         
         stopTap()
+        
+        if let l = latencyListener {
+            HardwareService.stopListeningToAudioUnit(l)
+            latencyListener = nil
+        }
         
         if case .ready(let e) = effectState,
            let avUnit = e.avAudioUnit,

@@ -84,6 +84,51 @@ closes when the effect goes away or the user closes it. Launch at login uses
 SMAppService, so the user can also change it in System Settings; the toggle
 re-reads the status each time the dropdown opens.
 
+## Audio flow
+
+```mermaid
+graph TD
+    A1["App on tapped channels (e.g. Spotify on 1-2)"] --> MIX["macOS stream mixer (tapped stream including ch 1-K)"]
+    A2["App on other channels (e.g. Pro Tools on 3-4)"] --> MIX
+    A4["App on another stream (same device)"] --> MIX3["macOS stream mixer (other stream)"]
+    A3["App on another device (e.g. Bluetooth headphones)"] --> MIX2["macOS stream mixer (other device)"]
+
+    MIX -- "direct output muted" --> X["Blocked"]
+    MIX -- "entire stream" --> SP["SpeakerPrep (tap buffer)"]
+
+    SP -- "tapped stereo pair" --> BYP{"Bypass?"}
+    BYP -- "off" --> FX["Effect plugin (e.g. CanOpener)"]
+    FX -- "processed stereo" --> DAC["Audio interface outputs"]
+    BYP -- "on (15 ms crossfade)" --> DAC
+
+    SP -- "all other channels (pass-through)" --> DAC
+    MIX3 -- "untouched" --> DAC
+    MIX2 --> OTHER["Other device outputs (untouched)"]
+
+    classDef app fill:#dbeafe,stroke:#3b82f6,color:#1e3a5f
+    classDef mixer fill:#fef3c7,stroke:#d97706,color:#78350f
+    classDef device fill:#dcfce7,stroke:#16a34a,color:#14532d
+    classDef plain fill:none,stroke:#6b7280,color:#374151
+
+    class A1,A2,A3,A4 app
+    class MIX,MIX2,MIX3 mixer
+    class DAC,OTHER device
+    class X,SP,BYP,FX plain
+```
+
+### Added latency
+
+CoreAudio taps one output stream at a time, so everything on the selected
+stream passes through SpeakerPrep's tap buffer while a tap is running:
+
+- **Tapped channels (effect on):** tap buffer + plugin latency.
+- **Tapped channels (bypassed):** tap buffer only. The plugin stays running in
+  the background so toggling bypass doesn't click or pop.
+- **Other channels on the same stream:** tap buffer only — they never go through
+  the plugin.
+- **Other streams on the same device (if any) & other devices:** untouched, with
+  no added latency.
+
 ## Tap setup (HardwareService.startTap)
 
 - Create a process tap on the target output stream. Inclusive (isExclusive =
@@ -92,7 +137,9 @@ re-reads the status each time the dropdown opens.
   exclusive tap leaks mute across all devices in coreaudiod once any process is
   active on the tapped device (e.g. muting Bluetooth headphones).
 - Create a private aggregate device that bundles the real device + the tap, so the
-  tap's channels show up as extra inputs on the aggregate (assumed to be last).
+  tap's channels show up as extra inputs on the aggregate (assumed to be last),
+  and set its kAudioDevicePropertyBufferFrameSize to layout.bufferSize (buffer
+  size is per-client in CoreAudio).
 - Create a HAL output unit on the aggregate. Formats are float, non-interleaved,
   full channel count of the tapped stream. Channel maps say "read input from the
   tap channels, write output back to exactly the stream we tapped, -1 elsewhere".

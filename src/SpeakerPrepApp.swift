@@ -55,6 +55,7 @@ private func shutdown(_ stateMachine: StateMachine) {
             deviceUID: nil,
             left: nil,
             effectID: nil,
+            bufferSize: 512,
             isTapping: false,
             isBypassed: false
         )

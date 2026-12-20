@@ -1,6 +1,6 @@
 # Open issues
 
-Resolved history lives in `done/issues.md`. Numbers continue from there.
+Resolved history lives in `done/issues.md`. Next issue: #51.
 
 ## Open questions
 

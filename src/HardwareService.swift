@@ -18,6 +18,30 @@ struct HardwareListener {
     let block: AudioObjectPropertyListenerBlock
 }
 
+private final class PropertyListenerBox {
+    let onChange: () -> Void
+    init(_ onChange: @escaping () -> Void) {
+        self.onChange = onChange
+    }
+}
+
+struct AudioUnitListener {
+    let unit: AudioUnit
+    let propertyID: AudioUnitPropertyID
+    let refCon: UnsafeMutableRawPointer
+}
+
+private func audioUnitPropertyCallback(
+    _ inRefCon: UnsafeMutableRawPointer,
+    _ inUnit: AudioUnit,
+    _ inID: AudioUnitPropertyID,
+    _ inScope: AudioUnitScope,
+    _ inElement: AudioUnitElement
+) {
+    let box = Unmanaged<PropertyListenerBox>.fromOpaque(inRefCon).takeUnretainedValue()
+    box.onChange()
+}
+
 private func effectInputCallback(
     _ inRefCon: UnsafeMutableRawPointer,
     _ ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
@@ -418,11 +442,67 @@ struct HardwareService {
             outputStreams.append(outputStream)
         }
 
+        var minBufferSize = 32
+        var maxBufferSize = 2048
+        if let range: AudioValueRange = readProperty(
+            deviceID, kAudioDevicePropertyBufferFrameSizeRange)
+        {
+            minBufferSize = Int(range.mMinimum)
+            maxBufferSize = Int(range.mMaximum)
+        }
+
+        let availableSampleRates = readAvailableSampleRates(deviceID)
+
         return Device(
             uid: deviceUID as String,
             name: deviceName as String,
+            minBufferSize: minBufferSize,
+            maxBufferSize: maxBufferSize,
+            availableSampleRates: availableSampleRates,
             outputStreams: outputStreams
         )
+    }
+
+    private static func readAvailableSampleRates(_ deviceID: AudioDeviceID) -> [Double] {
+        guard
+            let ranges: [AudioValueRange] = readPropertyArray(
+                deviceID, kAudioDevicePropertyAvailableNominalSampleRates)
+        else {
+            return []
+        }
+        let standard = [44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0]
+        var rates: Set<Double> = []
+        for range in ranges {
+            if range.mMinimum == range.mMaximum {
+                rates.insert(range.mMinimum)
+            } else {
+                for rate in standard where rate >= range.mMinimum && rate <= range.mMaximum {
+                    rates.insert(rate)
+                }
+            }
+        }
+        return rates.sorted()
+    }
+
+    static func setDeviceSampleRate(_ uid: String, _ sampleRate: Double) -> Bool {
+        guard let deviceID = deviceID(forUID: uid) else {
+            print("Error: Unable to find device \(uid) to set sample rate.")
+            return false
+        }
+        var rate = Float64(sampleRate)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectSetPropertyData(
+            deviceID, &addr, 0, nil,
+            UInt32(MemoryLayout<Float64>.size), &rate)
+        if status != noErr {
+            print("Error: Unable to set sample rate \(sampleRate) on \(uid): \(status)")
+            return false
+        }
+        return true
     }
 
     private static func makeStream(_ streamID: AudioStreamID) -> Stream? {
@@ -443,25 +523,27 @@ struct HardwareService {
             print("Error: Unable to read ASBD.")
             return nil
         }
+        let physicalASBD: AudioStreamBasicDescription = readProperty(
+            streamID,
+            kAudioStreamPropertyPhysicalFormat) ?? asbd
         let lo = Int(firstChannel - 1)
         let hi = lo + Int(asbd.mChannelsPerFrame)
         return Stream(
+            id: streamID,
             index: -1,
             lo: lo,
             hi: hi,
-            sampleRate: asbd.mSampleRate
+            sampleRate: asbd.mSampleRate,
+            bitDepth: Int(physicalASBD.mBitsPerChannel)
         )
     }
 
     static func currentEffects() -> [Effect] {
-        var effects: [EffectID: Effect] = [:]
+        var effects: [UInt64: Effect] = [:]
 
         let targetTypes: [UInt32] = [
-            kAudioUnitType_Effect
-            // Note: Some effects register as kAudioUnitType_MusicEffect if
-            // they support MIDI input, so if we were to support those we'd
-            // need to perhaps dedup across both types (if it is registered
-            // twice) and support MIDI input.
+            kAudioUnitType_Effect,
+            kAudioUnitType_MusicEffect,
         ]
 
         for typeCode in targetTypes {
@@ -481,8 +563,11 @@ struct HardwareService {
                     continue
                 }
                 let effect = makeEffect(component)
-                if effects[effect.effectID] == nil {
-                    effects[effect.effectID] = effect
+                let key =
+                    (UInt64(effect.effectID.componentManufacturer) << 32)
+                    | UInt64(effect.effectID.componentSubType)
+                if effects[key] == nil {
+                    effects[key] = effect
                 }
             }
         }
@@ -666,6 +751,19 @@ struct HardwareService {
         tapPtr.pointee.aggregateID = aggregateID
 
         print("AudioHardwareCreateAggregateDevice finished: \(aggregateID)")
+
+        var bufferFrames = UInt32(layout.bufferSize)
+        var bufferAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyBufferFrameSize,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let bufferStatus = AudioObjectSetPropertyData(
+            aggregateID, &bufferAddr, 0, nil,
+            UInt32(MemoryLayout<UInt32>.size), &bufferFrames)
+        if bufferStatus != noErr {
+            print("Error: failed to set aggregate buffer size to \(layout.bufferSize): \(bufferStatus)")
+        }
 
         var outputComponentDesc = AudioComponentDescription(
             componentType: kAudioUnitType_Output,
@@ -1124,7 +1222,22 @@ struct HardwareService {
         return listen(
             deviceID,
             kAudioObjectPropertyScopeGlobal,
-            [kAudioDevicePropertyNominalSampleRate, kAudioDevicePropertyDeviceIsAlive],
+            [
+                kAudioDevicePropertyNominalSampleRate,
+                kAudioDevicePropertyDeviceIsAlive,
+            ],
+            queue, onChange)
+    }
+
+    static func listenToStream(
+        _ streamID: AudioStreamID,
+        _ queue: DispatchQueue,
+        _ onChange: @escaping () -> Void
+    ) -> HardwareListener {
+        return listen(
+            streamID,
+            kAudioObjectPropertyScopeGlobal,
+            [kAudioStreamPropertyPhysicalFormat],
             queue, onChange)
     }
 
@@ -1138,6 +1251,37 @@ struct HardwareService {
             kAudioObjectPropertyScopeOutput,
             [kAudioProcessPropertyDevices],
             queue, onChange)
+    }
+
+    static func listenToEffectLatency(
+        _ avUnit: AVAudioUnit,
+        _ onChange: @escaping () -> Void
+    ) -> AudioUnitListener? {
+        let box = PropertyListenerBox(onChange)
+        let refCon = Unmanaged.passRetained(box).toOpaque()
+        let status = AudioUnitAddPropertyListener(
+            avUnit.audioUnit,
+            kAudioUnitProperty_Latency,
+            audioUnitPropertyCallback,
+            refCon)
+        guard status == noErr else {
+            Unmanaged<PropertyListenerBox>.fromOpaque(refCon).release()
+            print("Error: Unable to listen to effect latency: \(status)")
+            return nil
+        }
+        return AudioUnitListener(
+            unit: avUnit.audioUnit,
+            propertyID: kAudioUnitProperty_Latency,
+            refCon: refCon)
+    }
+
+    static func stopListeningToAudioUnit(_ listener: AudioUnitListener) {
+        AudioUnitRemovePropertyListenerWithUserData(
+            listener.unit,
+            listener.propertyID,
+            audioUnitPropertyCallback,
+            listener.refCon)
+        Unmanaged<PropertyListenerBox>.fromOpaque(listener.refCon).release()
     }
 
     static func stopListening(_ listener: HardwareListener, _ queue: DispatchQueue) {
